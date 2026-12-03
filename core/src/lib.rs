@@ -18,3 +18,5 @@ pub use error::Error;
 pub use fields::{Field, Message, Properties};
 pub use publisher::{Published, Publisher};
 pub use runtime::{block_on, runtime};
+/// The deadline type of every operation.
+pub use tokio::time::Instant;

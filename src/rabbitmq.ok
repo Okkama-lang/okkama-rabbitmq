@@ -1,0 +1,1123 @@
+module rabbitmq;
+
+// RabbitMQ (AMQP 0-9-1) client over a native extension (lapin, ABI 1).
+//
+//     let connection = await RabbitOptions(host: "localhost", user: "app",
+//         password: SecretBytes("secret")).connect();
+//     defer connection.close();
+//     await connection.declare_queue("orders");
+//     let publisher = await connection.publisher();
+//     match await publisher.publish("", "orders", "hello") {
+//         case Published.confirmed: ...
+//     }
+//
+// Every operation runs on the extension's own threads with a deadline
+// (RabbitOptions.timeout), so a slow broker never blocks other tasks, and a
+// cancelled task or a Within limit releases its caller at once.
+//
+// Outcomes. An error thrown before anything was sent says so
+// (invalid_argument, connect_failed, tls_failed, auth_failed, unavailable,
+// closed). A refusal by the broker (refused) took no effect. A publish ends
+// confirmed, returned, nacked or unknown; unknown (and unknown_outcome for
+// other operations) means it may have taken effect. The package never sends
+// anything twice: an in-doubt publish is the caller's to decide.
+//
+// Recovery. When the connection breaks, the next operation reconnects with
+// backoff within its own deadline, declares the recorded exchanges, queues
+// and bindings again, and goes on. Publishers and consumers open new
+// channels. Deliveries of the lost channel become stale: the broker requeues
+// them and delivers them again with redelivered() true.
+
+import "native" as rn;
+import "crypto/secret" take SecretBytes;
+import "time/duration" take Duration;
+import "encoding/utf" take Utf8Encoded, Utf8Decoded, InvalidUtf8;
+import "strings/parse" take Number;
+
+// Everything this package throws. Not sent: invalid_argument,
+// connect_failed, tls_failed, auth_failed, unavailable, closed. Answered by
+// the broker with no effect: refused. Possibly taken effect:
+// unknown_outcome. consumer_cancelled, stale_delivery and already_settled
+// concern consumers and deliveries.
+enum RabbitError is Error = (
+    // A setting or argument refused before sending.
+    invalid_argument(message is string),
+    // No connection (refused, unreachable, connect timeout).
+    connect_failed(message is string),
+    // TLS handshake or certificate verification failed.
+    tls_failed(message is string),
+    // The broker refused the login or the virtual host.
+    auth_failed(message is string),
+    // The connection is lost and was not recovered before the deadline
+    // (or recovery is off). The operation was not sent.
+    unavailable(message is string),
+    // The broker refused the operation with an AMQP reply code (403
+    // ACCESS_REFUSED, 404 NOT_FOUND, 405 RESOURCE_LOCKED, 406
+    // PRECONDITION_FAILED, ...). It did not take effect.
+    refused(code is int, text is string),
+    // Sent, or possibly sent, without an answer: the connection broke or the
+    // deadline passed. It may have taken effect; it is not sent again.
+    unknown_outcome(message is string),
+    // The broker cancelled the consumer (its queue was deleted).
+    consumer_cancelled(message is string),
+    // The connection, publisher or consumer was closed.
+    closed,
+    // The delivery's channel is gone; the broker requeues the message itself.
+    stale_delivery,
+    // The delivery was already acknowledged, rejected or requeued.
+    already_settled,
+    // A delivery body read as text is not UTF-8 at offset.
+    not_utf8(offset is int),
+    // Any other failure of the native layer.
+    failed(code is string, message is string)
+);
+
+// Translates the native layer's failures into RabbitError.
+hidden object RabbitFailure {
+    has code, message is string;
+
+    RabbitFailure(failure is NativeFailure) {
+        code = failure.code();
+        message = failure.message();
+    }
+
+    RabbitFailure(:code, :message);
+
+    error() is RabbitError {
+        if code == "invalid_argument" {
+            RabbitError.invalid_argument(message);
+        }
+        else if code == "connect_failed" {
+            RabbitError.connect_failed(message);
+        }
+        else if code == "tls_failed" {
+            RabbitError.tls_failed(message);
+        }
+        else if code == "auth_failed" {
+            RabbitError.auth_failed(message);
+        }
+        else if code == "unavailable" {
+            RabbitError.unavailable(message);
+        }
+        else if code == "refused" {
+            self.refusal(message);
+        }
+        else if code == "unknown_outcome" {
+            RabbitError.unknown_outcome(message);
+        }
+        else if code == "consumer_cancelled" {
+            RabbitError.consumer_cancelled(message);
+        }
+        else if code == "closed" || code == "already_closed" {
+            RabbitError.closed;
+        }
+        else if code == "stale_delivery" {
+            RabbitError.stale_delivery;
+        }
+        else if code == "already_settled" {
+            RabbitError.already_settled;
+        }
+        else {
+            RabbitError.failed(code, message);
+        }
+    }
+
+    // "<code> <text>" as RabbitError.refused(code, text).
+    hidden refusal(message is string) is RabbitError {
+        match message.find(" ") {
+            case Maybe.some(space): RabbitError.refused(
+                Number(message.slice(0, space)).int(),
+                message.slice(space + 1, message.length())
+            );
+            case Maybe.none: RabbitError.refused(0, message);
+        }
+    }
+}
+
+// Milliseconds of a duration, for the native layer.
+hidden object Millis {
+    has duration is Duration;
+
+    Millis(:duration);
+
+    int() is int {
+        int(duration.nanoseconds() / 1000000);
+    }
+}
+
+// Named values: headers of a message, or arguments of a declaration
+// (x-message-ttl, x-queue-type, x-dead-letter-exchange, ...). Each value is
+// text, an integer or a boolean. Building returns a new Fields:
+//
+//     Fields().text("x-queue-type", "quorum").int("x-delivery-limit", 5)
+object Fields {
+    has names is @string;
+    has kinds, ints is @int;
+    has texts is @string;
+
+    // No fields.
+    Fields() {
+        names = [];
+        kinds = [];
+        ints = [];
+        texts = [];
+    }
+
+    // Fields from parallel arrays (kinds 0 text, 1 integer, 2 boolean).
+    Fields(:names, :kinds, :texts, :ints);
+
+    // These fields and name as text.
+    text(name is string, value is string) is Fields {
+        Fields(names: names + [name], kinds: kinds + [0], texts: texts + [value], ints: ints + [0]);
+    }
+
+    // These fields and name as an integer.
+    int(name is string, value is int) is Fields {
+        Fields(
+            names: names + [name],
+            kinds: kinds + [1],
+            texts: texts + [""],
+            ints: ints + [value]
+        );
+    }
+
+    // These fields and name as a boolean.
+    bool(name is string, value is bool) is Fields {
+        let bit = if value {
+            1;
+        }
+        else {
+            0;
+        };
+        Fields(names: names + [name], kinds: kinds + [2], texts: texts + [""], ints: ints + [bit]);
+    }
+
+    // How many fields.
+    size() is int {
+        names.size();
+    }
+
+    // The names, in order.
+    names() is @string {
+        names;
+    }
+
+    hidden at(name is string, kind is int) is Maybe<int> {
+        let found = (0..names.size()).filter() -> i {
+            names[i] == name && kinds[i] == kind;
+        };
+        if found.size() > 0 {
+            Maybe.some(found[0]);
+        }
+        else {
+            Maybe<int>.none;
+        }
+    }
+
+    // The text field name; none when absent or of another kind.
+    text(name is string) is Maybe<string> {
+        match self.at(name, 0) {
+            case Maybe.some(i): Maybe.some(texts[i]);
+            case Maybe.none: Maybe<string>.none;
+        }
+    }
+
+    // The integer field name; none when absent or of another kind.
+    int(name is string) is Maybe<int> {
+        match self.at(name, 1) {
+            case Maybe.some(i): Maybe.some(ints[i]);
+            case Maybe.none: Maybe<int>.none;
+        }
+    }
+
+    // The boolean field name; none when absent or of another kind.
+    bool(name is string) is Maybe<bool> {
+        match self.at(name, 2) {
+            case Maybe.some(i): Maybe.some(ints[i] != 0);
+            case Maybe.none: Maybe<bool>.none;
+        }
+    }
+
+    // The kinds, in order: 0 text, 1 integer, 2 boolean.
+    kinds() is @int {
+        kinds;
+    }
+
+    // The text values, in order ("" for other kinds).
+    texts() is @string {
+        texts;
+    }
+
+    // The integer values, in order (booleans as 1 and 0; 0 for text).
+    ints() is @int {
+        ints;
+    }
+}
+
+// The properties of a message to publish. Empty text, zero timestamp and
+// zero expiration leave a property unset; priority -1 leaves it unset.
+// persistent asks the broker to write the message to disk (delivery mode 2);
+// it matters only for durable queues.
+object MessageProperties {
+    has texts is %string:string;
+    has persistent is bool;
+    has priority, timestamp is int;
+    has headers is Fields;
+
+    // The properties as given.
+    MessageProperties(
+        content_type is string = "",
+        content_encoding is string = "",
+        persistent is bool = false,
+        priority is int = -1,
+        correlation_id is string = "",
+        reply_to is string = "",
+        expiration is Duration = Duration(seconds: 0.rat()),
+        message_id is string = "",
+        timestamp is int = 0,
+        kind is string = "",
+        app_id is string = "",
+        user_id is string = "",
+        headers is Fields = Fields()
+    ) {
+        let ttl = Millis(duration: expiration).int();
+        let given is %string:string = [
+            "content_type": content_type,
+            "content_encoding": content_encoding,
+            "correlation_id": correlation_id,
+            "reply_to": reply_to,
+            "expiration": if ttl > 0 {
+                ttl.string();
+            }
+            else {
+                "";
+            },
+            "message_id": message_id,
+            "type": kind,
+            "app_id": app_id,
+            "user_id": user_id
+        ];
+        let empty is %string:string = [:];
+        texts = given.keys().reduce(empty) -> acc, k {
+            if given[k] != "" {
+                acc + [k: given[k]];
+            }
+            else {
+                acc;
+            }
+        };
+        self.persistent = persistent;
+        self.priority = priority;
+        self.timestamp = timestamp;
+        self.headers = headers;
+    }
+
+    // The text properties that are set, by AMQP name (content_type,
+    // correlation_id, expiration in milliseconds, type, ...).
+    texts() is %string:string {
+        texts;
+    }
+
+    // Whether the message is persistent (delivery mode 2).
+    persistent() is bool {
+        persistent;
+    }
+
+    // The priority; -1 when unset.
+    priority() is int {
+        priority;
+    }
+
+    // The timestamp in seconds since the Unix epoch; 0 when unset.
+    timestamp() is int {
+        timestamp;
+    }
+
+    // The headers.
+    headers() is Fields {
+        headers;
+    }
+}
+
+// What the broker said about one publish.
+enum Published = (
+    // The broker took responsibility for the message.
+    confirmed,
+    // Mandatory and unroutable: returned by the broker (312 NO_ROUTE), in no queue.
+    returned(code is int, text is string),
+    // The broker refused it (basic.nack), for example a full reject-publish queue.
+    nacked,
+    // No confirmation arrived (connection lost, deadline passed). It may be
+    // in a queue; it is not sent again.
+    unknown(reason is string)
+);
+
+// A queue as the broker reports it.
+object RabbitQueue {
+    has name is string;
+    has messages, consumers is int;
+
+    // name with its counts.
+    RabbitQueue(:name, :messages, :consumers);
+
+    // The name (the broker's for a declaration with an empty name).
+    name() is string {
+        name;
+    }
+
+    // Ready messages, not counting unacknowledged ones.
+    messages() is int {
+        messages;
+    }
+
+    // Active consumers.
+    consumers() is int {
+        consumers;
+    }
+}
+
+// Where and how to connect. Every argument is named and optional:
+//
+//     RabbitOptions(host: "mq.internal", port: 5671, user: "app",
+//         password: SecretBytes(secret), tls: true, authority: "/etc/ca.pem")
+//
+// tls verifies the broker's certificate and host name against the bundled
+// Mozilla roots plus authority (a PEM file); there is no way to turn
+// verification off. certificate and key (PEM files, key unencrypted PKCS#8)
+// add a client certificate; external logs in with it (SASL EXTERNAL)
+// instead of a password. timeout bounds each operation, recovery included.
+// recovery reconnects after a lost connection, waiting recovery_delay at
+// first and doubling up to recovery_longest_delay.
+object RabbitOptions {
+    has host, virtual_host, user, authority, certificate, key, name is string;
+    has port is int;
+    has password is SecretBytes;
+    has tls, external, recovery is bool;
+    has heartbeat, connect_timeout, timeout, recovery_delay, recovery_longest_delay is Duration;
+
+    // The settings as given; see above for the defaults.
+    RabbitOptions(
+        host is string = "localhost",
+        port is int = 5672,
+        virtual_host is string = "/",
+        user is string = "guest",
+        password is SecretBytes = SecretBytes(""),
+        tls is bool = false,
+        authority is string = "",
+        certificate is string = "",
+        key is string = "",
+        external is bool = false,
+        heartbeat is Duration = Duration(seconds: 20.rat()),
+        connect_timeout is Duration = Duration(seconds: 10.rat()),
+        timeout is Duration = Duration(seconds: 10.rat()),
+        recovery is bool = true,
+        recovery_delay is Duration = Duration(seconds: rat(1, 10)),
+        recovery_longest_delay is Duration = Duration(seconds: 5.rat()),
+        name is string = "okkama-rabbitmq"
+    ) {
+        self.host = host;
+        self.port = port;
+        self.virtual_host = virtual_host;
+        self.user = user;
+        self.password = password;
+        self.tls = tls;
+        self.authority = authority;
+        self.certificate = certificate;
+        self.key = key;
+        self.external = external;
+        self.heartbeat = heartbeat;
+        self.connect_timeout = connect_timeout;
+        self.timeout = timeout;
+        self.recovery = recovery;
+        self.recovery_delay = recovery_delay;
+        self.recovery_longest_delay = recovery_longest_delay;
+        self.name = name;
+    }
+
+    // Connects and logs in. Throws invalid_argument, connect_failed,
+    // tls_failed or auth_failed; the first connection is not retried.
+    async connect() is RabbitConnection {
+        let state = try {
+            await rn.connect(
+                host,
+                port,
+                virtual_host,
+                user,
+                password.export_bytes(),
+                tls,
+                authority,
+                certificate,
+                key,
+                external,
+                Millis(duration: heartbeat).int(),
+                Millis(duration: connect_timeout).int(),
+                recovery,
+                Millis(duration: recovery_delay).int(),
+                Millis(duration: recovery_longest_delay).int(),
+                name
+            );
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        };
+        RabbitConnection(state: state, timeout_ms: Millis(duration: timeout).int());
+    }
+}
+
+// A connection to RabbitMQ. Concurrent tasks may share it. Released when it
+// goes out of scope; close() closes it at once.
+object RabbitConnection {
+    has state is rn.Connection;
+    has timeout_ms is int;
+
+    // Adopts a native connection; use RabbitOptions.connect().
+    RabbitConnection(:state, :timeout_ms);
+
+    destroy {
+        rn.release_connection(state);
+    }
+
+    // Whether the connection is open now (false while it is lost and not yet recovered).
+    connected() is bool {
+        rn.connected(state);
+    }
+
+    // How many times the connection was reopened after a loss.
+    recoveries() is int {
+        rn.recoveries(state);
+    }
+
+    // Declares an exchange: direct, fanout, topic, headers or a plugin's kind.
+    // refused(406) when it exists with other settings.
+    async declare_exchange(
+        name is string,
+        kind is string = "direct",
+        durable is bool = true,
+        auto_delete is bool = false,
+        internal is bool = false,
+        arguments is Fields = Fields()
+    ) is void {
+        try {
+            await rn.declare_exchange(
+                state,
+                name,
+                kind,
+                durable,
+                auto_delete,
+                internal,
+                arguments.names(),
+                arguments.kinds(),
+                arguments.texts(),
+                arguments.ints(),
+                timeout_ms
+            );
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        }
+    }
+
+    // Whether an exchange exists.
+    async exchange_exists(name is string) is bool {
+        try {
+            await rn.exchange_exists(state, name, timeout_ms);
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        }
+    }
+
+    // Declares a queue; an empty name asks the broker for one. RabbitMQ 4
+    // refuses non-durable queues that are not exclusive (refused 541).
+    async declare_queue(
+        name is string,
+        durable is bool = true,
+        exclusive is bool = false,
+        auto_delete is bool = false,
+        arguments is Fields = Fields()
+    ) is RabbitQueue {
+        let parts = try {
+            await rn.declare_queue(
+                state,
+                name,
+                durable,
+                exclusive,
+                auto_delete,
+                arguments.names(),
+                arguments.kinds(),
+                arguments.texts(),
+                arguments.ints(),
+                timeout_ms
+            );
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        };
+        RabbitQueue(
+            name: parts[0],
+            messages: Number(parts[1]).int(),
+            consumers: Number(parts[2]).int()
+        );
+    }
+
+    // An existing queue's counts; refused(404) when it does not exist.
+    async inspect_queue(name is string) is RabbitQueue {
+        let counts = try {
+            await rn.inspect_queue(state, name, timeout_ms);
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        };
+        RabbitQueue(name: name, messages: counts[0], consumers: counts[1]);
+    }
+
+    hidden async queue_binding(
+        bind is bool,
+        queue is string,
+        exchange is string,
+        routing_key is string,
+        arguments is Fields
+    ) is void {
+        try {
+            await rn.bind_queue(
+                state,
+                bind,
+                queue,
+                exchange,
+                routing_key,
+                arguments.names(),
+                arguments.kinds(),
+                arguments.texts(),
+                arguments.ints(),
+                timeout_ms
+            );
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        }
+    }
+
+    // Routes messages of exchange with routing_key to queue.
+    async bind_queue(
+        queue is string,
+        exchange is string,
+        routing_key is string = "",
+        arguments is Fields = Fields()
+    ) is void {
+        await self.queue_binding(true, queue, exchange, routing_key, arguments);
+    }
+
+    // Removes a binding made by bind_queue.
+    async unbind_queue(
+        queue is string,
+        exchange is string,
+        routing_key is string = "",
+        arguments is Fields = Fields()
+    ) is void {
+        await self.queue_binding(false, queue, exchange, routing_key, arguments);
+    }
+
+    hidden async exchange_binding(
+        bind is bool,
+        destination is string,
+        source is string,
+        routing_key is string,
+        arguments is Fields
+    ) is void {
+        try {
+            await rn.bind_exchange(
+                state,
+                bind,
+                destination,
+                source,
+                routing_key,
+                arguments.names(),
+                arguments.kinds(),
+                arguments.texts(),
+                arguments.ints(),
+                timeout_ms
+            );
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        }
+    }
+
+    // Routes messages of source with routing_key to the exchange destination.
+    async bind_exchange(
+        destination is string,
+        source is string,
+        routing_key is string = "",
+        arguments is Fields = Fields()
+    ) is void {
+        await self.exchange_binding(true, destination, source, routing_key, arguments);
+    }
+
+    // Removes a binding made by bind_exchange.
+    async unbind_exchange(
+        destination is string,
+        source is string,
+        routing_key is string = "",
+        arguments is Fields = Fields()
+    ) is void {
+        await self.exchange_binding(false, destination, source, routing_key, arguments);
+    }
+
+    // Deletes a queue; how many messages it held.
+    async delete_queue(name is string, if_unused is bool = false, if_empty is bool = false) is int {
+        try {
+            await rn.delete_queue(state, name, if_unused, if_empty, timeout_ms);
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        }
+    }
+
+    // Deletes an exchange.
+    async delete_exchange(name is string, if_unused is bool = false) is void {
+        try {
+            await rn.delete_exchange(state, name, if_unused, timeout_ms);
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        }
+    }
+
+    // Removes a queue's ready messages; how many.
+    async purge_queue(name is string) is int {
+        try {
+            await rn.purge_queue(state, name, timeout_ms);
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        }
+    }
+
+    // A publisher with its own channel in confirm mode.
+    async publisher() is RabbitPublisher {
+        let channel = try {
+            await rn.open_publisher(state, timeout_ms);
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        };
+        RabbitPublisher(state: channel, timeout_ms: timeout_ms);
+    }
+
+    // A consumer of queue with manual acknowledgement and at most prefetch
+    // unacknowledged deliveries (0: no limit). exclusive refuses other consumers.
+    async consumer(
+        queue is string,
+        prefetch is int = 10,
+        exclusive is bool = false
+    ) is RabbitConsumer {
+        let channel = try {
+            await rn.open_consumer(state, queue, prefetch, exclusive, timeout_ms);
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        };
+        RabbitConsumer(state: channel, timeout_ms: timeout_ms);
+    }
+
+    // Closes the connection within the timeout. The broker requeues
+    // unacknowledged deliveries; later operations throw closed.
+    async close() is void {
+        try {
+            await rn.close(state, timeout_ms);
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        }
+    }
+}
+
+// Publishes with confirmations on a channel of its own. Concurrent tasks may
+// share it; each publish waits for its own confirmation.
+object RabbitPublisher {
+    has state is rn.Publisher;
+    has timeout_ms is int;
+
+    // Adopts a native publisher; use RabbitConnection.publisher().
+    RabbitPublisher(:state, :timeout_ms);
+
+    destroy {
+        rn.release_publisher(state);
+    }
+
+    // Publishes body to exchange ("" is the default exchange, which routes
+    // by queue name) and waits for the broker. mandatory makes an
+    // unroutable message come back as Published.returned. timeout (zero:
+    // the connection's) bounds sending and confirmation. Throws only when
+    // nothing was sent.
+    async publish(
+        exchange is string,
+        routing_key is string,
+        body is @byte,
+        properties is MessageProperties = MessageProperties(),
+        mandatory is bool = false,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is Published {
+        let limit = if Millis(duration: timeout).int() > 0 {
+            Millis(duration: timeout).int();
+        }
+        else {
+            timeout_ms;
+        };
+        let headers = properties.headers();
+        let persistent = if properties.persistent() {
+            1;
+        }
+        else {
+            -1;
+        };
+        let timestamp = if properties.timestamp() > 0 {
+            properties.timestamp();
+        }
+        else {
+            -1;
+        };
+        let parts = try {
+            await rn.publish(
+                state,
+                exchange,
+                routing_key,
+                body,
+                mandatory,
+                properties.texts(),
+                persistent,
+                properties.priority(),
+                timestamp,
+                headers.names(),
+                headers.kinds(),
+                headers.texts(),
+                headers.ints(),
+                limit
+            );
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        };
+        if parts[0] == "confirmed" {
+            Published.confirmed;
+        }
+        else if parts[0] == "returned" {
+            Published.returned(Number(parts[1]).int(), parts[2]);
+        }
+        else if parts[0] == "nacked" {
+            Published.nacked;
+        }
+        else {
+            Published.unknown(parts[1]);
+        }
+    }
+
+    // Publishes text as UTF-8; see publish above.
+    async publish(
+        exchange is string,
+        routing_key is string,
+        body is string,
+        properties is MessageProperties = MessageProperties(),
+        mandatory is bool = false,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is Published {
+        await self.publish(
+            exchange,
+            routing_key,
+            Utf8Encoded(body).bytes(),
+            properties,
+            mandatory,
+            timeout
+        );
+    }
+
+    // How many publishes went to the broker: one per call that got that
+    // far, never more (nothing is re-sent).
+    sent() is int {
+        rn.publisher_sent(state);
+    }
+
+    // Waits for outstanding confirmations within the timeout, then closes the channel.
+    async close() is void {
+        try {
+            await rn.close_publisher(state, timeout_ms);
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        }
+    }
+}
+
+// Receives deliveries of one queue. Subscribes again after a lost channel.
+object RabbitConsumer {
+    has state is rn.Consumer;
+    has timeout_ms is int;
+
+    // Adopts a native consumer; use RabbitConnection.consumer().
+    RabbitConsumer(:state, :timeout_ms);
+
+    destroy {
+        rn.release_consumer(state);
+    }
+
+    // The next delivery, or none when wait passes first. Throws unavailable
+    // when the connection stays lost, consumer_cancelled when the broker
+    // cancelled the subscription, and refused when the queue is gone.
+    async next(wait is Duration) is Maybe<RabbitDelivery> {
+        let found = try {
+            await rn.next(state, Millis(duration: wait).int());
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        };
+        match found {
+            case Maybe.some(delivery): Maybe.some(
+                RabbitDelivery(state: delivery, timeout_ms: timeout_ms)
+            );
+            case Maybe.none: Maybe<RabbitDelivery>.none;
+        }
+    }
+
+    // How many times it subscribed: 1, plus one per resubscription after a loss.
+    subscriptions() is int {
+        rn.consumer_subscriptions(state);
+    }
+
+    // Cancels the subscription and closes the channel. The broker requeues
+    // every unacknowledged delivery; ones still held become stale.
+    async close() is void {
+        try {
+            await rn.close_consumer(state, timeout_ms);
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        }
+    }
+}
+
+// One received message. Settle it with ack, nack or reject; one that goes
+// out of scope unsettled is requeued.
+object RabbitDelivery {
+    has state is rn.Delivery;
+    has timeout_ms is int;
+
+    // Adopts a native delivery; use RabbitConsumer.next().
+    RabbitDelivery(:state, :timeout_ms);
+
+    destroy {
+        rn.release_delivery(state);
+    }
+
+    // The body.
+    body() is @byte {
+        rn.delivery_body(state);
+    }
+
+    // The body as UTF-8 text; RabbitError.not_utf8 when it is not.
+    text() is string {
+        try {
+            Utf8Decoded(rn.delivery_body(state)).string();
+        }
+        catch InvalidUtf8.at(offset) {
+            throw RabbitError.not_utf8(offset);
+        }
+    }
+
+    // The exchange it was published to ("" for the default exchange).
+    exchange() is string {
+        rn.delivery_route(state)[0];
+    }
+
+    // The routing key it was published with.
+    routing_key() is string {
+        rn.delivery_route(state)[1];
+    }
+
+    // Whether the broker delivered it before (after a requeue or a lost channel).
+    redelivered() is bool {
+        rn.delivery_redelivered(state);
+    }
+
+    // The delivery tag on its channel.
+    tag() is int {
+        rn.delivery_tag(state);
+    }
+
+    hidden property(name is string) is string {
+        let texts = rn.delivery_texts(state);
+        if texts.has(name) {
+            texts[name];
+        }
+        else {
+            "";
+        }
+    }
+
+    // content-type, or "".
+    content_type() is string {
+        self.property("content_type");
+    }
+
+    // content-encoding, or "".
+    content_encoding() is string {
+        self.property("content_encoding");
+    }
+
+    // correlation-id, or "".
+    correlation_id() is string {
+        self.property("correlation_id");
+    }
+
+    // reply-to, or "".
+    reply_to() is string {
+        self.property("reply_to");
+    }
+
+    // message-id, or "".
+    message_id() is string {
+        self.property("message_id");
+    }
+
+    // type, or "".
+    kind() is string {
+        self.property("type");
+    }
+
+    // app-id, or "".
+    app_id() is string {
+        self.property("app_id");
+    }
+
+    // user-id, or "".
+    user_id() is string {
+        self.property("user_id");
+    }
+
+    // expiration in milliseconds as AMQP text, or "".
+    expiration() is string {
+        self.property("expiration");
+    }
+
+    // Whether it was published persistent (delivery mode 2).
+    persistent() is bool {
+        rn.delivery_numbers(state)[0] == 1;
+    }
+
+    // The priority, when set.
+    priority() is Maybe<int> {
+        let value = rn.delivery_numbers(state)[1];
+        if value >= 0 {
+            Maybe.some(value);
+        }
+        else {
+            Maybe<int>.none;
+        }
+    }
+
+    // The timestamp in seconds since the Unix epoch, when set.
+    timestamp() is Maybe<int> {
+        let value = rn.delivery_numbers(state)[2];
+        if value >= 0 {
+            Maybe.some(value);
+        }
+        else {
+            Maybe<int>.none;
+        }
+    }
+
+    // The headers whose values are text, integers or booleans.
+    headers() is Fields {
+        Fields(
+            names: rn.delivery_header_names(state),
+            kinds: rn.delivery_header_kinds(state),
+            texts: rn.delivery_header_texts(state),
+            ints: rn.delivery_header_ints(state)
+        );
+    }
+
+    // How many headers had other types (floats, byte arrays, nested
+    // tables such as x-death) and are not in headers().
+    skipped_headers() is int {
+        rn.delivery_numbers(state)[3];
+    }
+
+    // Whether its channel is gone; the broker requeues it by itself.
+    stale() is bool {
+        rn.delivery_stale(state);
+    }
+
+    // Whether it was acknowledged, rejected or requeued.
+    settled() is bool {
+        rn.delivery_settled(state);
+    }
+
+    hidden async settle(how is int, requeue is bool) is void {
+        try {
+            await rn.settle(state, how, requeue, timeout_ms);
+        }
+        catch failure is NativeFailure {
+            throw RabbitFailure(failure: failure).error();
+        }
+    }
+
+    // basic.ack: the broker forgets the message. stale_delivery when its
+    // channel is gone; unknown_outcome when the connection broke while sending.
+    async ack() is void {
+        await self.settle(0, false);
+    }
+
+    // basic.nack: requeue it, or drop it (dead-lettered when the queue has
+    // a dead-letter exchange).
+    async nack(requeue is bool = true) is void {
+        await self.settle(1, requeue);
+    }
+
+    // basic.reject: like nack.
+    async reject(requeue is bool = false) is void {
+        await self.settle(2, requeue);
+    }
+}
+
+test "fields build and read back by kind" {
+    let fields = Fields().text("x-queue-type", "quorum").int("x-delivery-limit", 5).bool(
+        "x-single-active-consumer",
+        true
+    );
+    test.is(fields.size(), 3);
+    test.is(fields.text("x-queue-type") else "", "quorum");
+    test.is(fields.int("x-delivery-limit") else 0, 5);
+    test.ok(fields.bool("x-single-active-consumer") else false);
+    test.ok(fields.int("x-queue-type") == Maybe<int>.none);
+    test.ok(fields.text("absent") == Maybe<string>.none);
+}
+
+test "properties leave empty values unset" {
+    let properties = MessageProperties(
+        content_type: "text/plain",
+        persistent: true,
+        expiration: Duration(seconds: 60.rat())
+    );
+    test.is(properties.texts().size(), 2);
+    test.is(properties.texts()["expiration"], "60000");
+    test.ok(properties.persistent());
+    test.is(properties.timestamp(), 0);
+    test.ok(!MessageProperties().persistent());
+}
+
+test "a broker refusal keeps its code and text" {
+    let failure = RabbitFailure(
+        code: "refused",
+        message: "406 PRECONDITION_FAILED - inequivalent arg"
+    );
+    let kept = match failure.error() {
+        case RabbitError.refused(code, text): code == 406
+            && text == "PRECONDITION_FAILED - inequivalent arg";
+        case _: false;
+    };
+    test.ok(kept);
+    let closed = match RabbitFailure(code: "already_closed", message: "").error() {
+        case RabbitError.closed: true;
+        case _: false;
+    };
+    test.ok(closed);
+}
