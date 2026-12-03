@@ -9,14 +9,13 @@
 //! 1 integer, 2 boolean), texts and integers, all of one length.
 use okkama_ext::{Cancel, Failure, Shared, extension, native, state};
 use rabbitmq_core::{
-    Client, Config, Consumer as CoreConsumer, Delivery as CoreDelivery, Error, ExchangeSpec, Field, Properties,
-    Instant, Publisher as CorePublisher, QueueSpec, Tls, block_on,
+    Client, Config, Consumer as CoreConsumer, Delivery as CoreDelivery, Error, ExchangeSpec, Field, Instant,
+    Properties, Publisher as CorePublisher, QueueSpec, Tls, block_on,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-
 
 /// A connection that recovers.
 #[state(shared)]
@@ -60,7 +59,12 @@ fn deadline(ms: i64) -> Result<Instant, Failure> {
     Ok(Instant::now() + millis(ms, "the timeout")?)
 }
 
-fn fields(names: Vec<String>, kinds: Vec<i64>, texts: Vec<String>, ints: Vec<i64>) -> Result<Vec<(String, Field)>, Failure> {
+fn fields(
+    names: Vec<String>,
+    kinds: Vec<i64>,
+    texts: Vec<String>,
+    ints: Vec<i64>,
+) -> Result<Vec<(String, Field)>, Failure> {
     let count = names.len();
     if kinds.len() != count || texts.len() != count || ints.len() != count {
         return Err(invalid("field arrays differ in length"));
@@ -118,10 +122,7 @@ fn connect(
     if !tls && (!authority.is_empty() || !certificate.is_empty() || !key.is_empty()) {
         return Err(invalid("certificates need TLS"));
     }
-    config.tls = tls.then(|| Tls {
-        authority: path(authority),
-        client_identity: path(certificate).zip(path(key)),
-    });
+    config.tls = tls.then(|| Tls { authority: path(authority), client_identity: path(certificate).zip(path(key)) });
     if tls && certificate.is_empty() != key.is_empty() {
         return Err(invalid("a client certificate needs its key and the other way round"));
     }
@@ -196,7 +197,12 @@ fn declare_exchange(
 
 /// Whether the exchange exists (a passive declaration).
 #[native(blocking)]
-fn exchange_exists(connection: Shared<Connection>, name: &str, timeout_ms: i64, cancel: &Cancel) -> Result<bool, Failure> {
+fn exchange_exists(
+    connection: Shared<Connection>,
+    name: &str,
+    timeout_ms: i64,
+    cancel: &Cancel,
+) -> Result<bool, Failure> {
     let (client, name, until) = (connection.0.clone(), name.to_owned(), deadline(timeout_ms)?);
     wait(cancel, async move { client.exchange_exists(&name, until).await })
 }
@@ -231,7 +237,12 @@ fn declare_queue(
 
 /// [ready messages, consumers] of an existing queue; refused 404 when it does not exist.
 #[native(blocking)]
-fn inspect_queue(connection: Shared<Connection>, name: &str, timeout_ms: i64, cancel: &Cancel) -> Result<Vec<i64>, Failure> {
+fn inspect_queue(
+    connection: Shared<Connection>,
+    name: &str,
+    timeout_ms: i64,
+    cancel: &Cancel,
+) -> Result<Vec<i64>, Failure> {
     let (client, name, until) = (connection.0.clone(), name.to_owned(), deadline(timeout_ms)?);
     let info = wait(cancel, async move { client.inspect_queue(&name, until).await })?;
     Ok(vec![i64::from(info.messages), i64::from(info.consumers)])
@@ -583,7 +594,13 @@ fn delivery_settled(delivery: &Delivery) -> bool {
 
 /// Settles the delivery: 0 ack, 1 nack, 2 reject; `requeue` for nack and reject.
 #[native(blocking)]
-fn settle(delivery: Shared<Delivery>, how: i64, requeue: bool, timeout_ms: i64, cancel: &Cancel) -> Result<(), Failure> {
+fn settle(
+    delivery: Shared<Delivery>,
+    how: i64,
+    requeue: bool,
+    timeout_ms: i64,
+    cancel: &Cancel,
+) -> Result<(), Failure> {
     let (delivery, until) = (delivery.0.clone(), deadline(timeout_ms)?);
     if !(0..=2).contains(&how) {
         return Err(invalid("unknown settlement"));
