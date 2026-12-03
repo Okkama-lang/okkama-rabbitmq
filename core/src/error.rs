@@ -73,9 +73,7 @@ impl Error {
             | Error::ConsumerCancelled(m) => m.clone(),
             Error::Refused { code, text } => format!("{code} {text}"),
             Error::Closed => "the object is closed".into(),
-            Error::StaleDelivery => {
-                "the delivery's channel is gone; the broker requeues the message by itself".into()
-            }
+            Error::StaleDelivery => "the delivery's channel is gone; the broker requeues the message by itself".into(),
             Error::AlreadySettled => "the delivery was already acknowledged, rejected or requeued".into(),
             Error::Cancelled => "the operation was cancelled; its outcome is unknown".into(),
         }
@@ -91,11 +89,15 @@ impl Error {
 
     /// A failure of an operation that was handed to the broker on one
     /// channel with nothing else in flight there: a channel-level reply code
-    /// is the broker's answer to it (no effect); anything else leaves the
-    /// outcome unknown.
+    /// is the broker's answer to it (no effect), and so is a connection-level
+    /// refusal of the command (503, 530, 540, 541; RabbitMQ 4 answers a
+    /// transient non-exclusive queue with 541). Anything else, a forced close
+    /// (320) or a broken connection, leaves the outcome unknown.
     pub fn after_sending(error: &lapin::Error) -> Self {
         match error.kind() {
-            ErrorKind::ProtocolError(amqp) if error.is_amqp_soft_error() => {
+            ErrorKind::ProtocolError(amqp)
+                if error.is_amqp_soft_error() || matches!(amqp.get_id(), 503 | 530 | 540 | 541) =>
+            {
                 Error::Refused { code: amqp.get_id(), text: amqp.get_message().to_string() }
             }
             _ => Error::Unknown(describe(error)),
@@ -116,9 +118,10 @@ impl Error {
             }
             ErrorKind::IOError(io) => {
                 let tls = io.get_ref().is_some_and(|inner| inner.is::<rustls::Error>())
-                    || io.get_ref().and_then(|inner| inner.downcast_ref::<std::io::Error>()).is_some_and(|inner| {
-                        inner.get_ref().is_some_and(|deeper| deeper.is::<rustls::Error>())
-                    });
+                    || io
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<std::io::Error>())
+                        .is_some_and(|inner| inner.get_ref().is_some_and(|deeper| deeper.is::<rustls::Error>()));
                 let certificate = io
                     .get_ref()
                     .and_then(|inner| inner.downcast_ref::<rustls::Error>())
@@ -127,7 +130,8 @@ impl Error {
                     Error::Tls("the broker's certificate failed verification".into())
                 } else if tls {
                     Error::Tls(format!("TLS failed ({})", io.kind()))
-                } else if io.kind() == std::io::ErrorKind::InvalidData || io.kind() == std::io::ErrorKind::InvalidInput {
+                } else if io.kind() == std::io::ErrorKind::InvalidData || io.kind() == std::io::ErrorKind::InvalidInput
+                {
                     Error::Tls(format!("TLS setup failed ({})", io.kind()))
                 } else {
                     Error::ConnectFailed(format!("cannot reach the broker ({})", io.kind()))
@@ -191,6 +195,21 @@ mod tests {
         assert!(!Error::Auth("x".into()).transient());
         assert!(!Error::Tls("x".into()).transient());
         assert!(!Error::Refused { code: 404, text: String::new() }.transient());
+    }
+
+    fn protocol(kind: lapin::protocol::AMQPErrorKind) -> lapin::Error {
+        lapin::ErrorKind::ProtocolError(lapin::protocol::AMQPError::new(kind, "TEXT".into())).into()
+    }
+
+    #[test]
+    fn broker_answers_to_a_command_are_refusals_and_forced_closes_are_unknown() {
+        use lapin::protocol::{AMQPErrorKind, AMQPHardError, AMQPSoftError};
+        let not_found = protocol(AMQPErrorKind::Soft(AMQPSoftError::NOTFOUND));
+        assert_eq!(Error::after_sending(&not_found).reply_code(), Some(404));
+        let internal = protocol(AMQPErrorKind::Hard(AMQPHardError::INTERNALERROR));
+        assert_eq!(Error::after_sending(&internal).reply_code(), Some(541));
+        let forced = protocol(AMQPErrorKind::Hard(AMQPHardError::CONNECTIONFORCED));
+        assert!(matches!(Error::after_sending(&forced), Error::Unknown(_)));
     }
 
     #[test]

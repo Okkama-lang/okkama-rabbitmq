@@ -88,7 +88,9 @@ impl Config {
             return Err(Error::InvalidArgument("connect timeout must be positive".into()));
         }
         if self.recovery.first_delay.is_zero() || self.recovery.max_delay < self.recovery.first_delay {
-            return Err(Error::InvalidArgument("recovery delays must be positive, the maximum not below the first".into()));
+            return Err(Error::InvalidArgument(
+                "recovery delays must be positive, the maximum not below the first".into(),
+            ));
         }
         Ok(())
     }
@@ -120,16 +122,16 @@ impl Config {
         };
         let cert_chain = match &tls.authority {
             None => None,
-            Some(path) => Some(
-                std::fs::read_to_string(path)
-                    .map_err(|e| Error::InvalidArgument(format!("cannot read the certificate authority file ({})", e.kind())))?,
-            ),
+            Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
+                Error::InvalidArgument(format!("cannot read the certificate authority file ({})", e.kind()))
+            })?),
         };
         let identity = match &tls.client_identity {
             None => None,
             Some((chain, key)) => Some(OwnedIdentity::PKCS8 {
-                pem: std::fs::read(chain)
-                    .map_err(|e| Error::InvalidArgument(format!("cannot read the client certificate file ({})", e.kind())))?,
+                pem: std::fs::read(chain).map_err(|e| {
+                    Error::InvalidArgument(format!("cannot read the client certificate file ({})", e.kind()))
+                })?,
                 key: std::fs::read(key)
                     .map_err(|e| Error::InvalidArgument(format!("cannot read the client key file ({})", e.kind())))?,
             }),

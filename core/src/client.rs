@@ -121,13 +121,17 @@ impl Client {
 
     async fn open(&self) -> Result<Connection, Error> {
         let tls = self.config.tls_config()?;
-        let properties = ConnectionProperties::default().with_connection_name(self.config.connection_name.clone().into());
+        let properties =
+            ConnectionProperties::default().with_connection_name(self.config.connection_name.clone().into());
         let runtime = lapin::runtime::default_runtime().map_err(|e| Error::ConnectFailed(describe(&e)))?;
         // lapin applies the connect timeout to the transport; this bounds the
         // AMQP handshake as well.
         let limit = self.config.connect_timeout + Duration::from_secs(1);
-        match tokio::time::timeout(limit, Connection::connect_uri_with_config(self.config.uri(), properties, tls, runtime))
-            .await
+        match tokio::time::timeout(
+            limit,
+            Connection::connect_uri_with_config(self.config.uri(), properties, tls, runtime),
+        )
+        .await
         {
             Err(_) => Err(Error::ConnectFailed("no answer from the broker within the connect timeout".into())),
             Ok(Err(error)) => Err(Error::connecting(&error)),
@@ -253,7 +257,9 @@ impl Client {
             Some((channel, made)) if made == generation && channel.status().connected() => channel,
             _ => match timeout_at(deadline, connection.create_channel()).await {
                 Err(_) => return Err(Error::Unavailable("the deadline passed while opening a channel".into())),
-                Ok(Err(error)) => return Err(Error::Unavailable(format!("cannot open a channel ({})", describe(&error)))),
+                Ok(Err(error)) => {
+                    return Err(Error::Unavailable(format!("cannot open a channel ({})", describe(&error))));
+                }
                 Ok(Ok(channel)) => channel,
             },
         };
@@ -321,7 +327,8 @@ impl Client {
     pub async fn declare_queue(&self, spec: QueueSpec, deadline: Instant) -> Result<QueueInfo, Error> {
         check_name("queue", &spec.name, true)?;
         let declared = spec.clone();
-        let info = self.admin(deadline, |channel| async move { declare_queue(&channel, &declared, false).await }).await?;
+        let info =
+            self.admin(deadline, |channel| async move { declare_queue(&channel, &declared, false).await }).await?;
         if !spec.name.is_empty() && !generated(&spec.name) {
             self.record(Entity::Queue(spec));
         }
@@ -331,8 +338,13 @@ impl Client {
     /// A queue's counts (passive declaration); `Refused` 404 when it does not exist.
     pub async fn inspect_queue(&self, name: &str, deadline: Instant) -> Result<QueueInfo, Error> {
         check_name("queue", name, false)?;
-        let spec =
-            QueueSpec { name: name.to_owned(), durable: false, exclusive: false, auto_delete: false, arguments: Vec::new() };
+        let spec = QueueSpec {
+            name: name.to_owned(),
+            durable: false,
+            exclusive: false,
+            auto_delete: false,
+            arguments: Vec::new(),
+        };
         self.admin(deadline, |channel| async move { declare_queue(&channel, &spec, true).await }).await
     }
 
@@ -376,8 +388,12 @@ impl Client {
             channel.queue_unbind(q, e, k, arguments_table).await.map_err(|e| Error::after_sending(&e))
         })
         .await?;
-        let removed =
-            Entity::QueueBinding { queue: queue.to_owned(), exchange: exchange.to_owned(), key: key.to_owned(), arguments };
+        let removed = Entity::QueueBinding {
+            queue: queue.to_owned(),
+            exchange: exchange.to_owned(),
+            key: key.to_owned(),
+            arguments,
+        };
         self.forget(|entity| *entity != removed);
         Ok(())
     }
@@ -432,7 +448,13 @@ impl Client {
     }
 
     /// Deletes a queue; the number of messages it held.
-    pub async fn delete_queue(&self, name: &str, if_unused: bool, if_empty: bool, deadline: Instant) -> Result<u32, Error> {
+    pub async fn delete_queue(
+        &self,
+        name: &str,
+        if_unused: bool,
+        if_empty: bool,
+        deadline: Instant,
+    ) -> Result<u32, Error> {
         check_name("queue", name, false)?;
         let queue = short("queue", name)?;
         let count = self
