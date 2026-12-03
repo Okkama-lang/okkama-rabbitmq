@@ -1,0 +1,6 @@
+[module]
+name = "rabbitmq"
+version = "0.1.0"
+
+[native]
+crate = "native"

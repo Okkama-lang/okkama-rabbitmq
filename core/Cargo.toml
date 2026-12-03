@@ -1,0 +1,23 @@
+[package]
+name = "okkama-rabbitmq-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "RabbitMQ adapter of okkama-rabbitmq over lapin: connections with recovery, topology, confirmed publishing, consumers; no Okkama SDK dependency"
+
+[lib]
+name = "rabbitmq_core"
+
+[dependencies]
+# AMQP 0-9-1 client (see docs/design.md, "Client choice"). Its own recovery is not used.
+lapin = { version = "=4.13.0", default-features = false, features = ["tokio", "rustls--ring", "rustls-webpki-roots-certs"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "time", "sync", "macros"] }
+futures-core = "0.3.34"
+# Only to recognise TLS failures inside lapin I/O errors; the version lapin uses.
+rustls = { version = "0.23.48", default-features = false }
+
+[dev-dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
