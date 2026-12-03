@@ -1,0 +1,476 @@
+module rabbitmq/live;
+
+// End-to-end checks of the package against a real broker
+// (scripts/rabbitmq-up.sh or the CI service), through the released toolchain:
+//
+//     okkama run -t --ext native/target/release/libokkama_rabbitmq.dylib tests/live.ok
+//
+// Settings: RABBITMQ_TEST_HOST, RABBITMQ_TEST_PORT, RABBITMQ_TEST_TLS_PORT,
+// RABBITMQ_TEST_PASSWORD and RABBITMQ_TEST_CERTS (the directory of
+// scripts/test-certs.sh), with the local test defaults. Connection loss and
+// broker restarts are tested in core/tests/live.rs, which can drive the broker.
+
+import "../src/rabbitmq" take RabbitOptions, RabbitConnection, RabbitPublisher, RabbitConsumer,
+    RabbitDelivery, RabbitError, Published, MessageProperties, Fields;
+import "crypto/secret" take SecretBytes;
+import "os/environment" take Environment;
+import "time/duration" take Duration;
+import "time/clock" take SystemClock;
+import "async/timeout" take Within, TimedOut;
+import "async/scope" take FutureGroup;
+import "async/atomic" take Atomic;
+
+// The broker under test.
+hidden object Broker {
+    has host, password, certs is string;
+    has port, tls_port is int;
+
+    Broker() {
+        let env = Environment();
+        host = env.maybe("RABBITMQ_TEST_HOST").text() else "127.0.0.1";
+        port = env.maybe("RABBITMQ_TEST_PORT").int() else 35672;
+        tls_port = env.maybe("RABBITMQ_TEST_TLS_PORT").int() else 35671;
+        password = env.maybe("RABBITMQ_TEST_PASSWORD").text() else "okkama-test-only";
+        certs = env.maybe("RABBITMQ_TEST_CERTS").text() else ".test/certs";
+    }
+
+    options() is RabbitOptions {
+        RabbitOptions(
+            host: host,
+            port: port,
+            virtual_host: "okkama",
+            user: "okkama",
+            password: SecretBytes(password)
+        );
+    }
+
+    async connect() is RabbitConnection {
+        await self.options().connect();
+    }
+
+    // A durable queue with a unique name that the broker removes after ten idle minutes.
+    async queue(connection is RabbitConnection, prefix is string) is string {
+        let name = prefix + "-" + self.now().string();
+        await connection.declare_queue(name: name, arguments: Fields().int("x-expires", 600000));
+        name;
+    }
+
+    now() is int {
+        int(SystemClock().monotonic_instant().reading().nanoseconds() / 1000000);
+    }
+
+    host() is string {
+        host;
+    }
+
+    port() is int {
+        port;
+    }
+
+    tls_port() is int {
+        tls_port;
+    }
+
+    password() is string {
+        password;
+    }
+
+    cert(name is string) is string {
+        certs + "/" + name;
+    }
+}
+
+// Publishes count numbered messages through a shared publisher.
+hidden object Sender {
+    Sender();
+
+    async run(
+        publisher is RabbitPublisher,
+        queue is string,
+        task is int,
+        count is int,
+        confirmed is Atomic<int>
+    ) is int {
+        for 0..count -> i {
+            let outcome = await publisher.publish("", queue, task.string() + "-" + i.string());
+            if outcome == Published.confirmed {
+                confirmed.replace(confirmed.value() + 1);
+            }
+        }
+        confirmed.value();
+    }
+}
+
+// Receives and acknowledges until wait passes without a delivery.
+hidden object Receiver {
+    Receiver();
+
+    async run(consumer is RabbitConsumer, wait is Duration) is int {
+        let received = Atomic(0);
+        loop {
+            let found = await consumer.next(wait);
+            if found == Maybe<RabbitDelivery>.none {
+                last;
+            }
+            let delivery = found else throw RabbitError.failed("test", "unreachable");
+            await delivery.ack();
+            received.replace(received.value() + 1);
+        }
+        received.value();
+    }
+}
+
+async test "publish with a confirmation, consume, acknowledge" {
+    let broker = Broker();
+    let connection = await broker.connect();
+    defer connection.close();
+    let queue = await broker.queue(connection, "e2e-confirm");
+    let publisher = await connection.publisher();
+    let properties = MessageProperties(
+        content_type: "text/plain",
+        persistent: true,
+        priority: 4,
+        correlation_id: "corr-7",
+        message_id: "m-7",
+        timestamp: 1700000000,
+        kind: "greeting",
+        headers: Fields().text("tenant", "eu").int("attempt", 2).bool("urgent", true)
+    );
+    let outcome = await publisher.publish("", queue, "hello", properties);
+    test.ok(outcome == Published.confirmed);
+    test.is(publisher.sent(), 1);
+    let consumer = await connection.consumer(queue: queue, prefetch: 5);
+    let delivery = (await consumer.next(Duration(seconds: 5.rat()))) else throw RabbitError.failed(
+        "test",
+        "no delivery"
+    );
+    test.is(delivery.text(), "hello");
+    test.is(delivery.exchange(), "");
+    test.is(delivery.routing_key(), queue);
+    test.ok(!delivery.redelivered());
+    test.is(delivery.content_type(), "text/plain");
+    test.is(delivery.correlation_id(), "corr-7");
+    test.is(delivery.message_id(), "m-7");
+    test.is(delivery.kind(), "greeting");
+    test.ok(delivery.persistent());
+    test.is(delivery.priority() else -1, 4);
+    test.is(delivery.timestamp() else -1, 1700000000);
+    test.is(delivery.headers().text("tenant") else "", "eu");
+    test.is(delivery.headers().int("attempt") else 0, 2);
+    test.ok(delivery.headers().bool("urgent") else false);
+    test.is(delivery.skipped_headers(), 0);
+    await delivery.ack();
+    test.ok(delivery.settled());
+    let again = try {
+        await delivery.ack();
+        "acked twice";
+    }
+    catch RabbitError.already_settled {
+        "already settled";
+    };
+    test.is(again, "already settled");
+    await consumer.close();
+    test.is((await connection.inspect_queue(queue)).messages(), 0);
+    await connection.delete_queue(queue);
+}
+
+async test "unroutable, refused and failed publishes have their own outcomes" {
+    let broker = Broker();
+    let connection = await broker.connect();
+    defer connection.close();
+    let exchange = "e2e-unroutable-" + broker.now().string();
+    await connection.declare_exchange(name: exchange, kind: "topic", durable: false);
+    let publisher = await connection.publisher();
+    let returned = await publisher.publish(
+        exchange: exchange,
+        routing_key: "nowhere",
+        body: "lost",
+        mandatory: true
+    );
+    test.ok(returned == Published.returned(312, "NO_ROUTE"));
+    test.ok(await publisher.publish(exchange, "nowhere", "dropped") == Published.confirmed);
+
+    let full = "e2e-full-" + broker.now().string();
+    await connection.declare_queue(
+        name: full,
+        arguments: Fields().int("x-max-length", 1).text("x-overflow", "reject-publish").int(
+            "x-expires",
+            600000
+        )
+    );
+    test.ok(await publisher.publish("", full, "first") == Published.confirmed);
+    test.ok(await publisher.publish("", full, "second") == Published.nacked);
+
+    let missing = await publisher.publish("e2e-no-such-exchange", "k", "x");
+    let unknown = match missing {
+        case Published.unknown(reason): reason.find("404") != Maybe<int>.none;
+        case _: false;
+    };
+    test.ok(unknown);
+    test.ok(await publisher.publish("", full, "third") == Published.nacked);
+    await connection.delete_queue(full);
+    await connection.delete_exchange(exchange);
+}
+
+async test "prefetch, requeue with the redelivered flag, reject" {
+    let broker = Broker();
+    let connection = await broker.connect();
+    defer connection.close();
+    let queue = await broker.queue(connection, "e2e-prefetch");
+    let publisher = await connection.publisher();
+    for 0..3 -> i {
+        await publisher.publish("", queue, "m" + i.string());
+    }
+    let consumer = await connection.consumer(queue: queue, prefetch: 2);
+    let wait = Duration(seconds: 5.rat());
+    let first = (await consumer.next(wait)) else throw RabbitError.failed("test", "first");
+    let second = (await consumer.next(wait)) else throw RabbitError.failed("test", "second");
+    test.ok(await consumer.next(Duration(seconds: rat(3, 10))) == Maybe<RabbitDelivery>.none);
+    await first.nack(true);
+    let third = (await consumer.next(wait)) else throw RabbitError.failed("test", "third");
+    await second.ack();
+    let fourth = (await consumer.next(wait)) else throw RabbitError.failed("test", "fourth");
+    // m2 and the requeued m0 arrive in some order; m0 is marked redelivered.
+    let bodies = [third.text(), fourth.text()];
+    test.ok(bodies.any() -> b {
+        b == "m0";
+    }
+        && bodies.any() -> b {
+            b == "m2";
+        });
+    let requeued = if third.text() == "m0" {
+        third;
+    }
+    else {
+        fourth;
+    };
+    test.ok(requeued.redelivered());
+    await third.reject();
+    await fourth.ack();
+    test.ok(await consumer.next(Duration(seconds: rat(3, 10))) == Maybe<RabbitDelivery>.none);
+    test.is((await connection.inspect_queue(queue)).messages(), 0);
+    await connection.delete_queue(queue);
+}
+
+async test "a delivery that goes out of scope unsettled is requeued" {
+    let broker = Broker();
+    let connection = await broker.connect();
+    defer connection.close();
+    let queue = await broker.queue(connection, "e2e-scope");
+    let publisher = await connection.publisher();
+    await publisher.publish("", queue, "kept");
+    let consumer = await connection.consumer(queue: queue, prefetch: 1);
+    let wait = Duration(seconds: 5.rat());
+    let probe = Taker();
+    test.is(await probe.forget(consumer, wait), "kept");
+    let back = (await consumer.next(wait)) else throw RabbitError.failed("test", "not requeued");
+    test.is(back.text(), "kept");
+    test.ok(back.redelivered());
+    await back.ack();
+    await connection.delete_queue(queue);
+}
+
+// Takes one delivery and lets it go out of scope without settling it.
+hidden object Taker {
+    Taker();
+
+    async forget(consumer is RabbitConsumer, wait is Duration) is string {
+        let delivery = (await consumer.next(wait)) else throw RabbitError.failed("test", "nothing");
+        delivery.text();
+    }
+}
+
+async test "topology: exchanges, bindings, passive checks and refusals" {
+    let broker = Broker();
+    let connection = await broker.connect();
+    defer connection.close();
+    let source = "e2e-source-" + broker.now().string();
+    let target = "e2e-target-" + broker.now().string();
+    await connection.declare_exchange(name: source, kind: "topic", durable: false);
+    await connection.declare_exchange(name: target, kind: "fanout", durable: false);
+    await connection.bind_exchange(target, source, "orders.#");
+    let queue = await broker.queue(connection, "e2e-topology");
+    await connection.bind_queue(queue, target);
+    let publisher = await connection.publisher();
+    await publisher.publish(source, "orders.eu.created", "routed");
+    await publisher.publish(source, "invoices.eu", "not routed");
+    let consumer = await connection.consumer(queue);
+    let only = (await consumer.next(Duration(seconds: 5.rat()))) else throw RabbitError.failed(
+        "test",
+        "nothing routed"
+    );
+    test.is(only.text(), "routed");
+    await only.ack();
+    test.ok(await consumer.next(Duration(seconds: rat(3, 10))) == Maybe<RabbitDelivery>.none);
+    test.ok(await connection.exchange_exists(source));
+    let inequivalent = try {
+        await connection.declare_queue(name: queue, arguments: Fields().int("x-max-length", 3));
+        0;
+    }
+    catch RabbitError.refused(code, _text) {
+        code;
+    };
+    test.is(inequivalent, 406);
+    // The refusal closed only the admin channel; the connection goes on.
+    test.is((await connection.inspect_queue(queue)).consumers(), 1);
+    await consumer.close();
+    await connection.unbind_queue(queue, target);
+    await connection.unbind_exchange(target, source, "orders.#");
+    await connection.delete_queue(queue);
+    await connection.delete_exchange(target);
+    await connection.delete_exchange(source);
+    test.ok(!(await connection.exchange_exists(source)));
+    let gone = try {
+        await connection.inspect_queue(queue);
+        0;
+    }
+    catch RabbitError.refused(code, _text) {
+        code;
+    };
+    test.is(gone, 404);
+}
+
+async test "credentials, permissions and TLS" {
+    let broker = Broker();
+    let wrong = try {
+        await RabbitOptions(
+            host: broker.host(),
+            port: broker.port(),
+            virtual_host: "okkama",
+            user: "okkama",
+            password: SecretBytes("wrong-secret-test-only")
+        ).connect();
+        "connected";
+    }
+    catch RabbitError.auth_failed(message) {
+        message;
+    };
+    test.ok(wrong != "connected");
+    test.ok(wrong.find("wrong-secret") == Maybe<int>.none);
+
+    let reader = await RabbitOptions(
+        host: broker.host(),
+        port: broker.port(),
+        virtual_host: "okkama",
+        user: "okkama_reader",
+        password: SecretBytes("reader-test-only")
+    ).connect();
+    defer reader.close();
+    let denied = try {
+        await reader.declare_queue("e2e-reader-may-not");
+        0;
+    }
+    catch RabbitError.refused(code, _text) {
+        code;
+    };
+    test.is(denied, 403);
+
+    let secure = await RabbitOptions(
+        host: "localhost",
+        port: broker.tls_port(),
+        virtual_host: "okkama",
+        user: "okkama",
+        password: SecretBytes(broker.password()),
+        tls: true,
+        authority: broker.cert("ca.pem")
+    ).connect();
+    defer secure.close();
+    test.ok(secure.connected());
+    let untrusted = try {
+        await RabbitOptions(
+            host: "localhost",
+            port: broker.tls_port(),
+            virtual_host: "okkama",
+            user: "okkama",
+            password: SecretBytes(broker.password()),
+            tls: true,
+            authority: broker.cert("other-ca.pem")
+        ).connect();
+        "connected";
+    }
+    catch RabbitError.tls_failed(_message) {
+        "tls";
+    };
+    test.is(untrusted, "tls");
+    let external = await RabbitOptions(
+        host: "localhost",
+        port: broker.tls_port(),
+        virtual_host: "okkama",
+        user: "",
+        tls: true,
+        authority: broker.cert("ca.pem"),
+        certificate: broker.cert("client-cert.pem"),
+        key: broker.cert("client-key.pem"),
+        external: true
+    ).connect();
+    defer external.close();
+    test.ok(await external.exchange_exists("amq.direct"));
+}
+
+async test "Within releases a waiting consumer promptly and nothing is lost" {
+    let broker = Broker();
+    let connection = await broker.connect();
+    defer connection.close();
+    let queue = await broker.queue(connection, "e2e-within");
+    let consumer = await connection.consumer(queue: queue, prefetch: 1);
+    let started = broker.now();
+    let bounded is Within<Maybe<RabbitDelivery>> = Within(
+        origin: consumer.next(Duration(seconds: 10.rat())),
+        limit: Duration(seconds: rat(1, 10)),
+        clock: SystemClock()
+    );
+    let outcome = try {
+        await bounded.outcome();
+        "delivered";
+    }
+    catch e is TimedOut {
+        "timed out";
+    };
+    test.is(outcome, "timed out");
+    let took = broker.now() - started;
+    test.ok(took < 1000);
+    let publisher = await connection.publisher();
+    await publisher.publish("", queue, "after the limit");
+    let delivery = (await consumer.next(Duration(seconds: 5.rat()))) else throw RabbitError.failed(
+        "test",
+        "lost after cancellation"
+    );
+    test.is(delivery.text(), "after the limit");
+    await delivery.ack();
+    await connection.delete_queue(queue);
+}
+
+async test "concurrent tasks share one publisher and one consumer" {
+    let broker = Broker();
+    let connection = await broker.connect();
+    defer connection.close();
+    let queue = await broker.queue(connection, "e2e-concurrent");
+    let publisher = await connection.publisher();
+    let confirmed = Atomic(0);
+    let senders is FutureGroup<int> = FutureGroup();
+    for 0..4 -> task {
+        senders.start(Sender().run(publisher, queue, task, 25, confirmed));
+    }
+    await senders.wait();
+    test.is(confirmed.value(), 100);
+    test.is(publisher.sent(), 100);
+    let consumer = await connection.consumer(queue: queue, prefetch: 20);
+    test.is(await Receiver().run(consumer, Duration(seconds: 1.rat())), 100);
+    await connection.delete_queue(queue);
+}
+
+async test "a closed connection refuses further work" {
+    let broker = Broker();
+    let connection = await broker.connect();
+    let publisher = await connection.publisher();
+    await connection.close();
+    test.ok(!connection.connected());
+    let after = try {
+        await publisher.publish("", "anything", "x");
+        "sent";
+    }
+    catch RabbitError.closed {
+        "closed";
+    };
+    test.is(after, "closed");
+}
