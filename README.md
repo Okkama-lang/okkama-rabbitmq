@@ -50,11 +50,19 @@ published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published,
    allow = ["rabbitmq"]
    ```
 
-   ```toml
-   # .cargo/config.toml in the project root (keep it out of version control)
-   [patch.crates-io]
-   okkama-ext = { path = "/ABSOLUTE/PATH/TO/SDK/okkama-ext" }
+   ```sh
+   # In the project root: crates.io replaced by a directory with the packed SDK and the
+   # crates of the package's native/Cargo.lock (keep .sdk and .cargo out of version control)
+   /PATH/TO/okkama-rabbitmq/scripts/sdk-candidate.sh /PATH/TO/OKKAMA "$PWD/.sdk" \
+     okkama-ext-abi-0.1.0.crate=SHA256 okkama-ext-macros-0.1.0.crate=SHA256 okkama-ext-0.1.0.crate=SHA256
+   mkdir -p .cargo && cp .sdk/config.toml .cargo/config.toml
    ```
+
+   `native/Cargo.lock` records the three SDK crates as crates.io packages and `blade build` is
+   `--locked`, so a `[patch.crates-io]` (which rewrites the lock) does not build; Cargo's source
+   replacement does. `scripts/sdk-candidate.sh` packs the SDK of an Okkama checkout with Okkama's
+   own `tools/sdk/check.py` packaging, checks each `.crate` against the sha256 given (all three or
+   none) and builds the directory source with every other crate of the lock checked against it.
 
 4. `blade sync` copies the package into `pkg/rabbitmq`, records it in `blade.lock` and runs no
    Cargo. `blade build` builds the library into `target/native/rabbitmq` (about a minute the
@@ -288,10 +296,9 @@ package installs no logger.
 
 ## Limitations
 
-- **SDK not published.** Building needs an SDK copy and a `[patch.crates-io]` entry (see
-  [Installation](#installation)), and hosted CI cannot build the native library (below). The
-  package's `Cargo.lock` records the SDK as a path dependency. When the SDK is published, the
-  patch goes away and the lock gets regenerated.
+- **SDK not published.** Building needs the SDK packed into a Cargo directory source that replaces
+  crates.io (see [Installation](#installation)). The package's `native/Cargo.lock` records the
+  SDK as crates.io packages, so once the SDK is published it builds from crates.io unchanged.
 - **No prebuilt libraries.** ABI 1 has no binary distribution, so every application builds the
   library with Rust.
 - **Header values** cross as text, 64-bit integers and booleans. Received headers of other AMQP
@@ -314,7 +321,7 @@ package installs no logger.
 | Rust integration tests (19): topology, refusals, properties, returns, nacks, prefetch, redelivery, concurrency, cancellation, memory-alarm deadline, forced close with an in-doubt publish and no replay, stale deliveries, broker restart, TLS, EXTERNAL, authentication | `cargo test --locked --manifest-path core/Cargo.toml --test live` (with `RABBITMQ_TEST_REQUIRED=1`, a missing broker fails) | the test broker |
 | Okkama module tests | `okkama run -t src/rabbitmq.ok` | Okkama 0.7.2 |
 | Okkama end-to-end through the native library (9 tests, including `Within`, concurrent tasks and TLS) | `okkama run -t --ext native/target/release/libokkama_rabbitmq.{dylib,so} tests/live.ok` | SDK copy, the test broker |
-| Independent Blade project (`blade sync/build/run`) running the README examples | `scripts/readme-examples.sh`, then `scripts/consumer-smoke.sh .test/readme/quickstart.ok tests/readme/quickstart.out` | SDK copy (`OKKAMA_EXT_PATCH`), the test broker |
+| Independent Blade project (`blade sync/build/run`) running the README examples | `scripts/readme-examples.sh`, then `scripts/consumer-smoke.sh .test/readme/quickstart.ok tests/readme/quickstart.out` | the SDK packed by `scripts/sdk-candidate.sh` (`OKKAMA_SDK_CANDIDATE`), the test broker |
 
 The test settings are `RABBITMQ_TEST_HOST`, `RABBITMQ_TEST_PORT` (35672),
 `RABBITMQ_TEST_TLS_PORT` (35671), `RABBITMQ_TEST_PASSWORD`, `RABBITMQ_TEST_CERTS` and
@@ -333,10 +340,15 @@ restart`) need `docker exec` access to that container.
   integration tests against a real RabbitMQ 4.4.1 with TLS, broker restart included. A missing
   broker fails the job.
 - **native-and-smoke**: syncs and compiles an independent Blade project made from the README
-  examples. It then **fails on purpose with `BLOCKED`**, because the native library cannot be
-  built without a public SDK. Its end-to-end tests and the Blade build and run never show as
-  green. Once the SDK is reachable, set the repository variable `OKKAMA_EXT_PATCH` to
-  `git=URL,rev=REV` and the same job builds and runs everything.
+  examples. For the native library
+  the Okkama commit whose SDK crates it packs and the sha256 of all three (what Okkama's
+  `tools/sdk/check.py` prints for it) come together, as the `workflow_dispatch` inputs
+  `sdk_candidate` and `sdk_crate_sha256` or as the pin `OKKAMA_SDK_COMMIT`/`OKKAMA_SDK_SHA256`
+  (empty today); one without the other fails the run. The job packs the SDK on the runner
+  (`scripts/sdk-candidate.sh`, every `.crate` checked), builds against it through Cargo source
+  replacement with `--locked` and an empty `CARGO_HOME`, and runs the Blade build and run and the
+  Okkama tests. With neither and the SDK not on crates.io it **fails on purpose with `BLOCKED`**
+  (Okkama-lang/okkama#1238); it never shows a skipped integration as green.
 
 ## Layout
 
