@@ -3,6 +3,7 @@ name = "okkama-rabbitmq-native"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
+license = "MIT OR Apache-2.0"
 publish = false
 description = "Okkama native extension rabbitmq/native: the SDK glue over okkama-rabbitmq-core"
 
