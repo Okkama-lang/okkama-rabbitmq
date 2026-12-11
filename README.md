@@ -344,12 +344,6 @@ restart`) need `docker exec` access to that container.
 
 ## License
 
-The owner has not chosen a license for this repository yet, so none is granted. The SDK it
-builds against is GPL-3.0-only. Applications that distribute the built library need a license
-compatible with that.
-
-## License
-
 Licensed under either of
 
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
