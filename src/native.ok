@@ -1,0 +1,230 @@
+module rabbitmq/native;
+
+// The native surface of okkama-rabbitmq (Rust over lapin, ABI 1). Use the
+// wrapper module rabbitmq instead: it owns every release and turns failures
+// into RabbitError. These declarations match native/src/lib.rs.
+//
+// Field arrays (headers, arguments) are parallel: names, kinds (0 text,
+// 1 integer, 2 boolean), texts and integers, all of one length. Every
+// timeout is in milliseconds, 1..86400000.
+
+// A connection that recovers; RabbitConnection owns it.
+native object Connection;
+
+// A confirm-mode channel; RabbitPublisher owns it.
+native object Publisher;
+
+// A channel with one subscription; RabbitConsumer owns it.
+native object Consumer;
+
+// One received message; RabbitDelivery owns it.
+native object Delivery;
+
+// Opens a connection; authority, certificate and key are PEM file paths ("" for none).
+native async connect(
+    host is string,
+    port is int,
+    virtual_host is string,
+    user is string,
+    password is @byte,
+    tls is bool,
+    authority is string,
+    certificate is string,
+    key is string,
+    external is bool,
+    heartbeat_ms is int,
+    connect_ms is int,
+    recovery is bool,
+    recovery_first_ms is int,
+    recovery_max_ms is int,
+    name is string
+) is Connection;
+
+// Closes the connection within timeout_ms.
+native async close(connection is Connection, timeout_ms is int) is void;
+
+// Whether the connection is open now.
+native connected(connection is Connection) is bool;
+
+// How many times the connection was reopened after a loss.
+native recoveries(connection is Connection) is int;
+
+// Releases the handle; the connection closes when nothing else uses it.
+native release_connection(connection is Connection) is void;
+
+// Declares an exchange of kind (direct, fanout, topic, headers or a plugin's type).
+native async declare_exchange(
+    connection is Connection,
+    name is string,
+    kind is string,
+    durable is bool,
+    auto_delete is bool,
+    internal is bool,
+    names is @string,
+    kinds is @int,
+    texts is @string,
+    ints is @int,
+    timeout_ms is int
+) is void;
+
+// Whether an exchange exists (passive declaration).
+native async exchange_exists(connection is Connection, name is string, timeout_ms is int) is bool;
+
+// Declares a queue: its name (the broker's for ""), ready messages and consumers, as text.
+native async declare_queue(
+    connection is Connection,
+    name is string,
+    durable is bool,
+    exclusive is bool,
+    auto_delete is bool,
+    names is @string,
+    kinds is @int,
+    texts is @string,
+    ints is @int,
+    timeout_ms is int
+) is @string;
+
+// Ready messages and consumers of an existing queue.
+native async inspect_queue(connection is Connection, name is string, timeout_ms is int) is @int;
+
+// Binds (bind true) or unbinds a queue.
+native async bind_queue(
+    connection is Connection,
+    bind is bool,
+    queue is string,
+    exchange is string,
+    routing_key is string,
+    names is @string,
+    kinds is @int,
+    texts is @string,
+    ints is @int,
+    timeout_ms is int
+) is void;
+
+// Binds (bind true) or unbinds an exchange to a source exchange.
+native async bind_exchange(
+    connection is Connection,
+    bind is bool,
+    destination is string,
+    source is string,
+    routing_key is string,
+    names is @string,
+    kinds is @int,
+    texts is @string,
+    ints is @int,
+    timeout_ms is int
+) is void;
+
+// Deletes a queue; how many messages it held.
+native async delete_queue(
+    connection is Connection,
+    name is string,
+    if_unused is bool,
+    if_empty is bool,
+    timeout_ms is int
+) is int;
+
+// Deletes an exchange.
+native async delete_exchange(
+    connection is Connection,
+    name is string,
+    if_unused is bool,
+    timeout_ms is int
+) is void;
+
+// Removes a queue's ready messages; how many.
+native async purge_queue(connection is Connection, name is string, timeout_ms is int) is int;
+
+// Opens a confirm-mode channel.
+native async open_publisher(connection is Connection, timeout_ms is int) is Publisher;
+
+// Publishes and waits for the confirmation: ["confirmed"], ["returned", code, text],
+// ["nacked"] or ["unknown", reason]. persistent, priority and timestamp are -1 when unset.
+native async publish(
+    publisher is Publisher,
+    exchange is string,
+    routing_key is string,
+    body is @byte,
+    mandatory is bool,
+    texts is %string:string,
+    persistent is int,
+    priority is int,
+    timestamp is int,
+    names is @string,
+    kinds is @int,
+    header_texts is @string,
+    ints is @int,
+    timeout_ms is int
+) is @string;
+
+// How many publishes were handed to the broker.
+native publisher_sent(publisher is Publisher) is int;
+
+// Waits for outstanding confirmations within timeout_ms, then closes the channel.
+native async close_publisher(publisher is Publisher, timeout_ms is int) is void;
+
+// Releases the handle; its channel closes.
+native release_publisher(publisher is Publisher) is void;
+
+// Subscribes to queue with manual acknowledgement and a prefetch limit.
+native async open_consumer(
+    connection is Connection,
+    queue is string,
+    prefetch is int,
+    exclusive is bool,
+    timeout_ms is int
+) is Consumer;
+
+// The next delivery, or none after wait_ms.
+native async next(consumer is Consumer, wait_ms is int) is Maybe<Delivery>;
+
+// How many times the consumer subscribed.
+native consumer_subscriptions(consumer is Consumer) is int;
+
+// Cancels the subscription and closes the channel within timeout_ms.
+native async close_consumer(consumer is Consumer, timeout_ms is int) is void;
+
+// Releases the handle; its channel closes and the broker requeues what is unacknowledged.
+native release_consumer(consumer is Consumer) is void;
+
+// The body.
+native delivery_body(delivery is Delivery) is @byte;
+
+// The exchange and the routing key.
+native delivery_route(delivery is Delivery) is @string;
+
+// Whether the broker delivered it before.
+native delivery_redelivered(delivery is Delivery) is bool;
+
+// The channel's delivery tag.
+native delivery_tag(delivery is Delivery) is int;
+
+// The text properties that are set, by name.
+native delivery_texts(delivery is Delivery) is %string:string;
+
+// Persistent (-1 unset, 0, 1), priority and timestamp (-1 unset), skipped headers.
+native delivery_numbers(delivery is Delivery) is @int;
+
+// Header names.
+native delivery_header_names(delivery is Delivery) is @string;
+
+// Header kinds.
+native delivery_header_kinds(delivery is Delivery) is @int;
+
+// Header texts.
+native delivery_header_texts(delivery is Delivery) is @string;
+
+// Header integers and booleans.
+native delivery_header_ints(delivery is Delivery) is @int;
+
+// Whether the delivery's channel is gone.
+native delivery_stale(delivery is Delivery) is bool;
+
+// Whether it was acknowledged, rejected or requeued.
+native delivery_settled(delivery is Delivery) is bool;
+
+// 0 ack, 1 nack, 2 reject; requeue for nack and reject.
+native async settle(delivery is Delivery, how is int, requeue is bool, timeout_ms is int) is void;
+
+// Releases the handle; an unsettled delivery is requeued.
+native release_delivery(delivery is Delivery) is void;
