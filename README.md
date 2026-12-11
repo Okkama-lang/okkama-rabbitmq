@@ -10,45 +10,33 @@ mandatory returns and unknown outcomes, consumers with a prefetch limit and manu
 that may already have reached the broker is **never sent again** by the package.
 
 Status: 0.1.0, work in progress on branch `work/rabbitmq-package`. CI:
-[Actions](https://github.com/Okkama-lang/okkama-rabbitmq/actions/workflows/ci.yml). Read
-[What CI can and cannot check](#what-ci-can-and-cannot-check) first. Building the native library
-needs the unpublished Rust SDK, so CI cannot run those jobs yet.
+[Actions](https://github.com/Okkama-lang/okkama-rabbitmq/actions/workflows/ci.yml). CI builds the
+native library and runs it end to end on Linux x86_64; see
+[What CI can and cannot check](#what-ci-can-and-cannot-check).
 
 ## Requirements and compatibility
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.2 (release archives) | Native extensions need ABI 1, which loads on Unix only. Verified end to end on macOS arm64. On Linux x86_64, see [docs/verification.md](docs/verification.md). |
+| Okkama / Blade | 0.7.5 (release archives) | Native extensions need ABI 1, which loads on Unix only. Verified end to end on macOS arm64 (locally) and Linux x86_64 (CI); see [docs/verification.md](docs/verification.md). |
 | Native ABI | 1 (`OKKAMA_EXT_ABI`) | Matched exactly by the host. |
-| Okkama Rust SDK | `okkama-ext` 0.1.0 with blocking cancellation (Okkama #1238, #1257) | **Not published** yet (no crates.io release, not in a public repository). See [Installation](#installation). |
+| Okkama Rust SDK | `okkama-ext` 0.1.0 with blocking cancellation (Okkama #1238, #1257) | From crates.io; `native/Cargo.lock` pins the checksums of its three crates. |
 | Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. |
 | RabbitMQ | 4.4 (tested 4.4.1) | Classic queues; quorum queues through arguments. RabbitMQ 4 refuses transient non-exclusive queues. |
 | Client | lapin 4.13.0, rustls 0.23 with ring | No OpenSSL. lapin's own automatic recovery is not used. |
 
 ## Installation
 
-The SDK is not on crates.io yet. The package's `native/Cargo.toml` asks for it as it will be
-published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published, the
-*application* tells Cargo where an SDK copy is. Steps from a clean checkout:
-
-1. Install Okkama 0.7.2 from the [release page](https://github.com/Okkama-lang/okkama/releases/tag/v0.7.2).
+1. Install Okkama 0.7.5 from the [release page](https://github.com/Okkama-lang/okkama/releases/tag/v0.7.5).
    Check the `.sha256`, then run `./install.sh --prefix DIR` and put `DIR/bin` on `PATH`.
-   `scripts/install-okkama.sh DIR` does both.
-2. Get an SDK copy: the crates `okkama-ext`, `okkama-ext-macros` and `okkama-ext-abi` of
-   Okkama's `okkama-rs/crates` at `31325422a` (the SDK under MIT OR Apache-2.0, #1238, with
-   #1257; Okkama PR #1342) or later, for example
-   `git archive 31325422a okkama-rs/crates/okkama-ext okkama-rs/crates/okkama-ext-macros okkama-rs/crates/okkama-ext-abi`.
-   From that revision on their `Cargo.toml` files state `edition`, `rust-version` and
-   `license = "MIT OR Apache-2.0"` themselves, so a standalone copy builds as it is (older
-   revisions inherit them from the Okkama workspace and are GPL-3.0-only). To build from the
-   `.crate` files a release would publish instead, run `python3 tools/sdk/check.py OUT --commit
-   31325422a` in that Okkama checkout, check the sha256 of `OUT/pkg/crates/*.crate`
-   (`okkama-ext-abi-0.1.0.crate` `c533945a0625fbe190828c546fcd93926c19a720cbaece9ae8633aafdd38da04`,
-   `okkama-ext-macros-0.1.0.crate` `b1371e19eeb31fb8c5aaf4041851a30177547e755dd6796b9afdad059e141f2b`,
-   `okkama-ext-0.1.0.crate` `033bca715b17d61834896c485557afe2df77c81c0700fd43a541d7c9f2c2c4ff`),
-   unpack the three and patch all three in step 3, not only `okkama-ext`.
-3. In your project, depend on this package with a pinned version, allow its native code, and
-   point Cargo at the SDK:
+   `scripts/install-okkama.sh DIR` does both. Install Rust 1.97 or newer for the native library.
+2. The package's `native/Cargo.toml` asks for the Okkama Rust SDK from crates.io
+   (`okkama-ext = "0.1.0"`) and `native/Cargo.lock` pins it, so Cargo needs no configuration.
+   To build against an unreleased SDK instead, `scripts/sdk-candidate.sh` packs the SDK of an
+   Okkama checkout with Okkama's own `tools/sdk/check.py` packaging into a Cargo directory source
+   (each `.crate` checked against the sha256 given) whose `config.toml` goes into the project's
+   `.cargo/`.
+3. In your project, depend on this package with a pinned version and allow its native code:
 
    ```toml
    # blade.toml
@@ -57,12 +45,6 @@ published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published,
 
    [native]
    allow = ["rabbitmq"]
-   ```
-
-   ```toml
-   # .cargo/config.toml in the project root (keep it out of version control)
-   [patch.crates-io]
-   okkama-ext = { path = "/ABSOLUTE/PATH/TO/SDK/okkama-ext" }
    ```
 
 4. `blade sync` copies the package into `pkg/rabbitmq`, records it in `blade.lock` and runs no
@@ -297,10 +279,6 @@ package installs no logger.
 
 ## Limitations
 
-- **SDK not published.** Building needs an SDK copy and a `[patch.crates-io]` entry (see
-  [Installation](#installation)), and hosted CI cannot build the native library (below). The
-  package's `Cargo.lock` records the SDK as a path dependency. When the SDK is published, the
-  patch goes away and the lock gets regenerated.
 - **No prebuilt libraries.** ABI 1 has no binary distribution, so every application builds the
   library with Rust.
 - **Header values** cross as text, 64-bit integers and booleans. Received headers of other AMQP
@@ -321,9 +299,9 @@ package installs no logger.
 | Test broker (RabbitMQ 4.4.1 with TLS, a reader and an EXTERNAL user) | `scripts/rabbitmq-up.sh`; `scripts/rabbitmq-down.sh [--remove]` | Docker |
 | Rust unit tests | `cargo test --locked --manifest-path core/Cargo.toml --lib` | Rust |
 | Rust integration tests (19): topology, refusals, properties, returns, nacks, prefetch, redelivery, concurrency, cancellation, memory-alarm deadline, forced close with an in-doubt publish and no replay, stale deliveries, broker restart, TLS, EXTERNAL, authentication | `cargo test --locked --manifest-path core/Cargo.toml --test live` (with `RABBITMQ_TEST_REQUIRED=1`, a missing broker fails) | the test broker |
-| Okkama module tests | `okkama run -t src/rabbitmq.ok` | Okkama 0.7.2 |
-| Okkama end-to-end through the native library (9 tests, including `Within`, concurrent tasks and TLS) | `okkama run -t --ext native/target/release/libokkama_rabbitmq.{dylib,so} tests/live.ok` | SDK copy, the test broker |
-| Independent Blade project (`blade sync/build/run`) running the README examples | `scripts/readme-examples.sh`, then `scripts/consumer-smoke.sh .test/readme/quickstart.ok tests/readme/quickstart.out` | SDK copy (`OKKAMA_EXT_PATCH`), the test broker |
+| Okkama module tests | `okkama run -t src/rabbitmq.ok` | Okkama 0.7.5 |
+| Okkama end-to-end through the native library (9 tests, including `Within`, concurrent tasks and TLS) | `okkama run -t --ext native/target/release/libokkama_rabbitmq.{dylib,so} tests/live.ok` | Rust, the test broker |
+| Independent Blade project (`blade sync/build/run`) running the README examples | `scripts/readme-examples.sh`, then `scripts/consumer-smoke.sh .test/readme/quickstart.ok tests/readme/quickstart.out` | `OKKAMA_SDK_PUBLISHED=1` (the SDK from crates.io) or an SDK packed by `scripts/sdk-candidate.sh` (`OKKAMA_SDK_CANDIDATE`), the test broker |
 
 The test settings are `RABBITMQ_TEST_HOST`, `RABBITMQ_TEST_PORT` (35672),
 `RABBITMQ_TEST_TLS_PORT` (35671), `RABBITMQ_TEST_PASSWORD`, `RABBITMQ_TEST_CERTS` and
@@ -336,16 +314,20 @@ restart`) need `docker exec` access to that container.
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pull requests with
 `contents: read` permissions:
 
-- **okkama**: released Okkama 0.7.2 (sha256 checked). It runs `okkama fmt --check`, `okkama lint`
+- **okkama**: released Okkama 0.7.5 (sha256 checked). It runs `okkama fmt --check`, `okkama lint`
   and `okkama check` on the module, the tests and the README examples, plus the module tests.
 - **core**: rustfmt, clippy `-D warnings`, `cargo build --locked`, unit tests, and the
   integration tests against a real RabbitMQ 4.4.1 with TLS, broker restart included. A missing
   broker fails the job.
-- **native-and-smoke**: syncs and compiles an independent Blade project made from the README
-  examples. It then **fails on purpose with `BLOCKED`**, because the native library cannot be
-  built without a public SDK. Its end-to-end tests and the Blade build and run never show as
-  green. Once the SDK is reachable, set the repository variable `OKKAMA_EXT_PATCH` to
-  `git=URL,rev=REV` and the same job builds and runs everything.
+- **native-and-smoke** (native x86_64 runner): builds the native library against `okkama-ext`
+  0.1.0 from crates.io with `--locked` and an empty `CARGO_HOME`, then runs the README examples in
+  an independent Blade project (`blade sync/build/run`, output compared, `--no-native` refused) and
+  the Okkama end-to-end tests through the library against the test broker. An unreleased SDK can
+  be tested instead: the Okkama commit whose SDK crates the job packs and the sha256 of all three
+  (what Okkama's `tools/sdk/check.py` prints) come together, as the `workflow_dispatch` inputs
+  `sdk_candidate` and `sdk_crate_sha256` or as the pin `OKKAMA_SDK_COMMIT`/`OKKAMA_SDK_SHA256`
+  (empty); one without the other fails the run. With neither and no SDK on crates.io the job
+  **fails on purpose with `BLOCKED`**; it never shows a skipped integration as green.
 
 ## Layout
 
@@ -359,6 +341,12 @@ restart`) need `docker exec` access to that container.
 | `scripts/` | The test broker, test certificates, the consumer smoke and README extraction. |
 | `docs/design.md` | Client choice, threading, cancellation, recovery and no-replay design. |
 | `docs/verification.md` | What was run where, with results. |
+
+## License
+
+The owner has not chosen a license for this repository yet, so none is granted. The SDK it
+builds against is GPL-3.0-only. Applications that distribute the built library need a license
+compatible with that.
 
 ## License
 
@@ -376,7 +364,6 @@ any additional terms or conditions.
 
 The native library is built from `native/` and `core/` together with the Rust crates pinned in
 `native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
-distributes a built library has to follow them too. The SDK crates (`okkama-ext`,
-`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from Okkama `31325422a` (#1238) on;
-SDK revisions before it, such as d79ec7cc4, are GPL-3.0-only, and a distributed library built
-with one of those may have to meet GPL-3.0 terms.
+distributes a built library has to follow them too. The SDK crates this package builds against
+(`okkama-ext`, `okkama-ext-abi` and `okkama-ext-macros` 0.1.0 from crates.io) are MIT OR
+Apache-2.0.

@@ -1,5 +1,20 @@
 # Verification record
 
+## 2026-12-11: Okkama 0.7.5 and `okkama-ext` 0.1.0 from crates.io
+
+- **macOS arm64** (locally): released Okkama/Blade 0.7.5 (archive checked against its `.sha256`),
+  the SDK from crates.io (`--locked`, a fresh `CARGO_HOME`), RabbitMQ 4.4.1 from
+  `scripts/rabbitmq-up.sh`: format and check of the module, `scripts/readme-examples.sh`,
+  `scripts/consumer-smoke.sh` for `quickstart` and `tls-deadline` (independent project,
+  `blade sync/build/run`, output compared, `--no-native` refused), and `tests/live.ok` through the
+  library the smoke built: all passed.
+- **Linux x86_64** (CI, native runner): the same steps in the `native-and-smoke` job, plus the
+  `okkama` and `core` jobs, all green on Okkama 0.7.5 and the crates.io SDK
+  ([runs](https://github.com/Okkama-lang/okkama-rabbitmq/actions/workflows/ci.yml)).
+
+The record below (2026-12-04) is the earlier verification with Okkama 0.7.2 and an unpublished SDK
+copy.
+
 Results of the checks run on 2026-12-04 for 0.1.0 on `work/rabbitmq-package`, with released
 Okkama/Blade 0.7.2 (archives checked against their `.sha256`, installed with `install.sh
 --prefix` into a private prefix) and an SDK copy of Okkama's `fix/1257-blocking-cancel`
