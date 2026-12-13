@@ -63,7 +63,7 @@ this README. CI compiles it in an independent Blade project, and `scripts/consum
 builds and runs it against the test broker, where the SDK is available (see below).
 
 <!-- example: quickstart -->
-```okkama
+```typescript
 module app;
 
 import "pkg/rabbitmq/src/rabbitmq" take RabbitOptions, Published, MessageProperties, RabbitError;
@@ -121,7 +121,7 @@ async main() is int {
 TLS with a verified certificate, and a deadline on a consumer (prints `timed out`):
 
 <!-- example: tls-deadline -->
-```okkama
+```typescript
 module app;
 
 import "pkg/rabbitmq/src/rabbitmq" take RabbitOptions, RabbitDelivery;
